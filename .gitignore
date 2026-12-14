@@ -1,0 +1,9 @@
+.aws-sam/
+samconfig.toml
+*.zip
+.env
+__pycache__/
+comparacion_indices.json
+kb_sam.json
+*.log
+nohup.out

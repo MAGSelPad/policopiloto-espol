@@ -1,0 +1,563 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  PoliCopiloto ESPOL (Grupo 9) - Copiloto multimodal serverless en Telegram con Amazon Bedrock.
+  Pila reproducible: API, Lambdas, tablas, buckets, secreto, dashboard, alarmas y presupuesto.
+  La Knowledge Base se crea con scripts/crear_kb.py y su ingesta con scripts/sincronizar_kb.py (o se reutiliza una existente con KbId).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Identidad de la pila}
+        Parameters: [Prefijo, RetencionLogsDias]
+      - Label: {default: Base de conocimiento y modelos}
+        Parameters: [KbId, ModeloId, ModeloFoundationId, ModeloStt, ModoVoz]
+      - Label: {default: Voz (FFmpeg)}
+        Parameters: [CapaFfmpegArn]
+      - Label: {default: Seguridad y abuso}
+        Parameters: [LimiteMensajesPorMinuto, LimiteMensajesPorDia, MaxCaracteresTexto]
+      - Label: {default: Vigilante de documentos}
+        Parameters: [BucketDocumentos, ProgramaVigilante, VigilanteEstado, VigilanteAvisarSiempre]
+      - Label: {default: Costos y alertas}
+        Parameters: [EmailAlertas, PresupuestoMensualUsd, PrecioEntrada, PrecioSalida, LimiteSolicitudesPorSegundo, RafagaSolicitudes]
+
+Parameters:
+  Prefijo:
+    Type: String
+    Default: policopiloto-sam
+    AllowedPattern: '^[a-z][a-z0-9-]{2,30}$'
+    Description: Prefijo de todos los recursos (minusculas, digitos y guiones). Debe ser distinto del de otras pilas.
+  KbId:
+    Type: String
+    Default: PENDIENTE
+    Description: ID de la Knowledge Base (10 caracteres). Existente o creada con scripts/sincronizar_kb.py.
+  ModeloId:
+    Type: String
+    Default: us.amazon.nova-2-lite-v1:0
+    Description: Perfil de inferencia del modelo de respuesta
+  ModeloFoundationId:
+    Type: String
+    Default: amazon.nova-2-lite-v1:0
+    Description: Modelo base asociado al perfil (confirmar con get-inference-profile)
+  ModeloStt:
+    Type: String
+    Default: mistral.voxtral-small-24b-2507
+  ModoVoz:
+    Type: String
+    Default: bedrock
+    AllowedValues: [bedrock, transcribe]
+    Description: bedrock funciona en el Plan gratuito; transcribe exige Plan de pago
+  CapaFfmpegArn:
+    Type: String
+    Default: ''
+    Description: ARN de la capa Lambda con /opt/bin/ffmpeg. Vacio = sin capa (la voz fallara).
+  RetencionLogsDias:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+  EmailAlertas:
+    Type: String
+    Default: ''
+    Description: Correo para alarmas y presupuesto. Vacio = sin suscripcion ni presupuesto.
+  PresupuestoMensualUsd:
+    Type: Number
+    Default: 5
+    Description: Presupuesto mensual (uso bruto, sin descontar creditos) para la alerta
+  PrecioEntrada:
+    Type: Number
+    Default: 0.33
+    Description: USD por 1M de tokens de entrada del modelo (VERIFICAR en la pagina de precios de Bedrock)
+  PrecioSalida:
+    Type: Number
+    Default: 2.75
+    Description: USD por 1M de tokens de salida del modelo (VERIFICAR en la pagina de precios de Bedrock)
+  LimiteMensajesPorMinuto:
+    Type: Number
+    Default: 8
+    MinValue: 1
+    Description: Mensajes por minuto y por persona antes de recibir un aviso y dejar de procesarse
+  LimiteMensajesPorDia:
+    Type: Number
+    Default: 150
+    MinValue: 1
+    Description: Mensajes por dia y por persona (protege el gasto en Bedrock)
+  MaxCaracteresTexto:
+    Type: Number
+    Default: 1000
+    MinValue: 50
+    Description: Largo maximo de un mensaje de texto
+  LimiteSolicitudesPorSegundo:
+    Type: Number
+    Default: 20
+    Description: Limite sostenido de la HTTP API (solicitudes por segundo)
+  RafagaSolicitudes:
+    Type: Number
+    Default: 40
+    Description: Rafaga maxima de la HTTP API
+  BucketDocumentos:
+    Type: String
+    Default: ''
+    Description: Bucket con documents/ que revisa el vigilante (el que usa tu Knowledge Base). Vacio = el bucket de documentos de esta pila.
+  ProgramaVigilante:
+    Type: String
+    Default: 'cron(0 12 ? * MON *)'
+    Description: Programacion del vigilante en UTC. Por defecto los lunes 12:00 UTC (07:00 en Ecuador).
+  VigilanteEstado:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: DISABLED pausa la programacion sin borrar nada.
+  VigilanteAvisarSiempre:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: true = aviso por SNS en cada corrida; false = solo cuando hay hallazgos nuevos.
+
+Conditions:
+  TieneCapa: !Not [!Equals [!Ref CapaFfmpegArn, '']]
+  TieneEmail: !Not [!Equals [!Ref EmailAlertas, '']]
+  BucketExterno: !Not [!Equals [!Ref BucketDocumentos, '']]
+  UsarTranscribe: !Equals [!Ref ModoVoz, transcribe]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [x86_64]
+    CodeUri: src/
+
+Resources:
+  # ================= Secretos =================
+  Secreto:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${Prefijo}/telegram'
+      Description: Token del bot (poner con scripts/configurar_secreto.sh) y secreto del webhook (generado)
+      GenerateSecretString:
+        SecretStringTemplate: '{"token":"REEMPLAZAR_CON_TOKEN_DE_BOTFATHER"}'
+        GenerateStringKey: webhook_secret
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  # ================= Datos =================
+  TablaMemoria:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${Prefijo}-chat-memory'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: chat_id, AttributeType: S}
+        - {AttributeName: ts, AttributeType: N}
+      KeySchema:
+        - {AttributeName: chat_id, KeyType: HASH}
+        - {AttributeName: ts, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+  TablaUpdates:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${Prefijo}-processed-updates'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: update_id, AttributeType: N}
+      KeySchema:
+        - {AttributeName: update_id, KeyType: HASH}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+
+  TablaLimites:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${Prefijo}-rate-limits'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: clave, AttributeType: S}
+      KeySchema:
+        - {AttributeName: clave, KeyType: HASH}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+
+  BucketMedia:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${Prefijo}-media-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expirar-1-dia, Status: Enabled, ExpirationInDays: 1}
+  BucketMediaPolitica:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BucketMedia
+      PolicyDocument:
+        Statement:
+          - Sid: SoloTLS
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt BucketMedia.Arn, !Sub '${BucketMedia.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+  BucketDocs:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${Prefijo}-docs-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+  BucketDocsPolitica:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BucketDocs
+      PolicyDocument:
+        Statement:
+          - Sid: SoloTLS
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt BucketDocs.Arn, !Sub '${BucketDocs.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+  # ================= Logs =================
+  LogsProcesador:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Prefijo}-procesador'
+      RetentionInDays: !Ref RetencionLogsDias
+  LogsReceptor:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Prefijo}-receptor'
+      RetentionInDays: !Ref RetencionLogsDias
+
+  LogsVigilante:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Prefijo}-vigilante'
+      RetentionInDays: !Ref RetencionLogsDias
+
+  # ================= API =================
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref LimiteSolicitudesPorSegundo
+        ThrottlingBurstLimit: !Ref RafagaSolicitudes
+
+  # ================= Lambdas =================
+  Procesador:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${Prefijo}-procesador'
+      Handler: procesador.lambda_handler
+      MemorySize: 512
+      Timeout: 120
+      AutoPublishAlias: live
+      Layers: !If [TieneCapa, [!Ref CapaFfmpegArn], !Ref AWS::NoValue]
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+      LoggingConfig:
+        LogGroup: !Ref LogsProcesador
+      Environment:
+        Variables:
+          SECRETO_ARN: !Ref Secreto
+          KB_ID: !Ref KbId
+          BUCKET_MEDIA: !Ref BucketMedia
+          TABLA_MEMORIA: !Ref TablaMemoria
+          TTL_MEMORIA: expires_at
+          TABLA_UPDATES: !Ref TablaUpdates
+          TTL_UPDATES: expires_at
+          UPDATE_ID_TYPE: 'N'
+          KB_SEARCH_CONFIG: vectorSearchConfiguration
+          MODELO_ID: !Ref ModeloId
+          MODELO_STT: !Ref ModeloStt
+          MODO_VOZ: !Ref ModoVoz
+          IDIOMA_VOZ: es-US
+          STT_AUDIO_FORMAT: wav
+          STT_MAX_TOKENS: '1500'
+          MAX_VOICE_DURATION_SECONDS: '120'
+          MAX_VOICE_BYTES: '5242880'
+          FFMPEG_TIMEOUT_SECONDS: '15'
+          MAX_CARACTERES_TEXTO: !Ref MaxCaracteresTexto
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Query, dynamodb:GetItem, dynamodb:PutItem, dynamodb:BatchWriteItem, dynamodb:DeleteItem]
+              Resource: !GetAtt TablaMemoria.Arn
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt TablaUpdates.Arn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref Secreto
+            - Effect: Allow
+              Action: bedrock:Retrieve
+              Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/${KbId}'
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource:
+                - !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ModeloId}'
+                - !Sub 'arn:aws:bedrock:*::foundation-model/${ModeloFoundationId}'
+                - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/${ModeloStt}'
+            - !If
+              - UsarTranscribe
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${BucketMedia.Arn}/*'
+              - !Ref AWS::NoValue
+            - !If
+              - UsarTranscribe
+              - Effect: Allow
+                Action: [transcribe:StartTranscriptionJob, transcribe:GetTranscriptionJob]
+                Resource: '*'
+              - !Ref AWS::NoValue
+
+  Receptor:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${Prefijo}-receptor'
+      Handler: receptor.lambda_handler
+      MemorySize: 128
+      Timeout: 10
+      LoggingConfig:
+        LogGroup: !Ref LogsReceptor
+      Environment:
+        Variables:
+          SECRETO_ARN: !Ref Secreto
+          FUNCION_PROCESADORA: !Ref ProcesadorAliaslive
+          TABLA_UPDATES: !Ref TablaUpdates
+          TTL_UPDATES: expires_at
+          UPDATE_ID_TYPE: 'N'
+          TABLA_LIMITES: !Ref TablaLimites
+          LIMITE_MENSAJES_MIN: !Ref LimiteMensajesPorMinuto
+          LIMITE_MENSAJES_DIA: !Ref LimiteMensajesPorDia
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt TablaLimites.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:DeleteItem]
+              Resource: !GetAtt TablaUpdates.Arn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref Secreto
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: [!GetAtt Procesador.Arn, !Sub '${Procesador.Arn}:*']
+      Events:
+        Telegram:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /telegram
+            Method: POST
+
+  # ================= Vigilante de documentos =================
+  # Revisa cada semana si los PDF oficiales cambiaron en su fuente. Solo escribe en incoming/ y _vigilante/;
+  # nunca en documents/ ni en la Knowledge Base. Una persona aprueba con scripts/vigilar_documentos.py.
+  Vigilante:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${Prefijo}-vigilante'
+      CodeUri: src_vigilante/
+      Handler: vigilante.lambda_handler
+      MemorySize: 256
+      Timeout: 840
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+      LoggingConfig:
+        LogGroup: !Ref LogsVigilante
+      Environment:
+        Variables:
+          BUCKET_DOCS: !If [BucketExterno, !Ref BucketDocumentos, !Ref BucketDocs]
+          PREFIJO_DOCS: documents/
+          TEMA_ARN: !Ref TemaAlertas
+          AVISAR_SIEMPRE: !Ref VigilanteAvisarSiempre
+          PAUSA_S: '1'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !Sub
+                - 'arn:${AWS::Partition}:s3:::${Bkt}'
+                - Bkt: !If [BucketExterno, !Ref BucketDocumentos, !Ref BucketDocs]
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource:
+                - !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bkt}/documents/*'
+                  - Bkt: !If [BucketExterno, !Ref BucketDocumentos, !Ref BucketDocs]
+                - !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bkt}/_vigilante/*'
+                  - Bkt: !If [BucketExterno, !Ref BucketDocumentos, !Ref BucketDocs]
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource:
+                - !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bkt}/incoming/*'
+                  - Bkt: !If [BucketExterno, !Ref BucketDocumentos, !Ref BucketDocs]
+                - !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bkt}/_vigilante/*'
+                  - Bkt: !If [BucketExterno, !Ref BucketDocumentos, !Ref BucketDocs]
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref TemaAlertas
+  ReglaVigilante:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${Prefijo}-vigilante-programado'
+      Description: Revision programada de documentos oficiales (no aprueba ni indexa nada)
+      ScheduleExpression: !Ref ProgramaVigilante
+      State: !Ref VigilanteEstado
+      Targets:
+        - Id: vigilante
+          Arn: !GetAtt Vigilante.Arn
+  PermisoReglaVigilante:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Vigilante
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ReglaVigilante.Arn
+
+  # ================= Alertas =================
+  TemaAlertas:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${Prefijo}-alertas'
+  SuscripcionEmail:
+    Type: AWS::SNS::Subscription
+    Condition: TieneEmail
+    Properties:
+      TopicArn: !Ref TemaAlertas
+      Protocol: email
+      Endpoint: !Ref EmailAlertas
+
+  AlarmaErroresProcesador:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefijo}-procesador-errores'
+      AlarmDescription: El procesador devolvio errores de ejecucion
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref Procesador}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TemaAlertas]
+  AlarmaThrottlesProcesador:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefijo}-procesador-throttles'
+      AlarmDescription: Lambda rechazo invocaciones por limite de concurrencia
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions: [{Name: FunctionName, Value: !Ref Procesador}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TemaAlertas]
+  AlarmaDuracionProcesador:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefijo}-procesador-duracion-p95'
+      AlarmDescription: El p95 de duracion se acerca al timeout de 120 s
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions: [{Name: FunctionName, Value: !Ref Procesador}]
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TemaAlertas]
+  AlarmaErroresVigilante:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefijo}-vigilante-errores'
+      AlarmDescription: El vigilante de documentos fallo (permisos, tiempo agotado o error inesperado)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref Vigilante}]
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TemaAlertas]
+  AlarmaApi5xx:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Prefijo}-api-5xx'
+      AlarmDescription: La API devolvio errores 5xx a Telegram
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions: [{Name: ApiId, Value: !Ref Api}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TemaAlertas]
+
+  Presupuesto:
+    Type: AWS::Budgets::Budget
+    Condition: TieneEmail
+    Properties:
+      Budget:
+        BudgetName: !Sub '${Prefijo}-mensual'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref PresupuestoMensualUsd, Unit: USD}
+        CostTypes: {IncludeCredit: false, IncludeRefund: false}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref EmailAlertas}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref EmailAlertas}]
+
+  # ================= Dashboard =================
+  Panel:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${Prefijo}-copiloto'
+      DashboardBody: !Sub |
+        {"widgets":[{"type":"text","x":0,"y":0,"width":24,"height":3,"properties":{"markdown":"# PoliCopiloto ESPOL · Panel operativo\nMétricas EMF del namespace `CopilotoG9` (dimensión `Canal`: texto, voz, imagen) y métricas de Lambda y API Gateway. **Contrato de métricas:** se pueden agregar métricas nuevas, no renombrar las existentes. El costo es una **estimación** de las llamadas a Nova (RAG) con los precios de los parámetros de la pila; no incluye transcripción ni visión."}},{"type":"metric","x":0,"y":3,"width":6,"height":3,"properties":{"title":"Mensajes procesados (rango)","region":"${AWS::Region}","view":"singleValue","stat":"Sum","setPeriodToTimeRange":true,"metrics":[[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"MensajesProcesados\"','Sum'))","id":"k0","label":"Mensajes procesados (rango)"}]]}},{"type":"metric","x":6,"y":3,"width":6,"height":3,"properties":{"title":"Errores (rango)","region":"${AWS::Region}","view":"singleValue","stat":"Sum","setPeriodToTimeRange":true,"metrics":[[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"Errores\"','Sum'))","id":"k6","label":"Errores (rango)"}]]}},{"type":"metric","x":12,"y":3,"width":6,"height":3,"properties":{"title":"Costo estimado Nova (rango, USD)","region":"${AWS::Region}","view":"singleValue","stat":"Sum","setPeriodToTimeRange":true,"metrics":[[{"expression":"(SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionInputTokens\"','Sum'))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionInputTokens\"','Sum')))*${PrecioEntrada}/1000000+(SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionOutputTokens\"','Sum'))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionOutputTokens\"','Sum')))*${PrecioSalida}/1000000","id":"k12","label":"Costo estimado Nova (rango, USD)"}]]}},{"type":"metric","x":18,"y":3,"width":6,"height":3,"properties":{"title":"Costo estimado por 1000 mensajes (USD)","region":"${AWS::Region}","view":"singleValue","stat":"Sum","setPeriodToTimeRange":true,"metrics":[[{"expression":"(((SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionInputTokens\"','Sum'))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionInputTokens\"','Sum')))*${PrecioEntrada}/1000000)+((SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionOutputTokens\"','Sum'))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionOutputTokens\"','Sum')))*${PrecioSalida}/1000000))/SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"MensajesProcesados\"','Sum'))*1000","id":"k18","label":"Costo estimado por 1000 mensajes (USD)"}]]}},{"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Mensajes por canal","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":60,"stat":"Sum","metrics":[[{"expression":"SEARCH('{CopilotoG9,Canal} MetricName=\"MensajesProcesados\"','Sum',60)","id":"m1","label":"Mensajes"}]]}},{"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"Latencia total por canal (promedio y p95, ms)","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":60,"stat":"Average","metrics":[[{"expression":"SEARCH('{CopilotoG9,Canal} MetricName=\"LatenciaMs\"','Average',60)","id":"l1","label":"promedio"}],[{"expression":"SEARCH('{CopilotoG9,Canal} MetricName=\"LatenciaMs\"','p95',60)","id":"l2","label":"p95"}]]}},{"type":"metric","x":0,"y":12,"width":12,"height":7,"properties":{"title":"Comportamiento del RAG (conteos)","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":300,"stat":"Sum","metrics":[[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"Rechazos\"','Sum',300))","id":"q0","label":"Rechazos"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"SinResultados\"','Sum',300))","id":"q1","label":"SinResultados"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"Aclaraciones\"','Sum',300))","id":"q2","label":"Aclaraciones"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"FallosValidacion\"','Sum',300))","id":"q3","label":"FallosValidacion"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"RespuestaParcialValidada\"','Sum',300))","id":"q4","label":"RespuestaParcialValidada"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ReparacionesExitosas\"','Sum',300))","id":"q5","label":"ReparacionesExitosas"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ConsultaPersonal\"','Sum',300))","id":"q6","label":"ConsultaPersonal"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"RechazoRevertido\"','Sum',300))","id":"q7","label":"RechazoRevertido"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"RespuestasRapidas\"','Sum',300))","id":"q8","label":"RespuestasRapidas"}]]}},{"type":"metric","x":12,"y":12,"width":12,"height":7,"properties":{"title":"Latencia por etapa (promedio, ms)","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":300,"stat":"Average","metrics":[[{"expression":"AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionMs\"','Average',300))","id":"s0","label":"ClasificacionMs"}],[{"expression":"AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"RecuperacionMs\"','Average',300))","id":"s1","label":"RecuperacionMs"}],[{"expression":"AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionMs\"','Average',300))","id":"s2","label":"GeneracionMs"}],[{"expression":"AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"TranscripcionMs\"','Average',300))","id":"s3","label":"TranscripcionMs"}],[{"expression":"AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"InferenciaVisionMs\"','Average',300))","id":"s4","label":"InferenciaVisionMs"}],[{"expression":"AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"DescargaImagenMs\"','Average',300))","id":"s5","label":"DescargaImagenMs"}]]}},{"type":"metric","x":0,"y":19,"width":12,"height":6,"properties":{"title":"Tokens de Nova por etapa","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":300,"stat":"Sum","metrics":[[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionInputTokens\"','Sum',300))","id":"t0","label":"ClasificacionInputTokens"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionOutputTokens\"','Sum',300))","id":"t1","label":"ClasificacionOutputTokens"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionInputTokens\"','Sum',300))","id":"t2","label":"GeneracionInputTokens"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionOutputTokens\"','Sum',300))","id":"t3","label":"GeneracionOutputTokens"}]]}},{"type":"metric","x":12,"y":19,"width":12,"height":6,"properties":{"title":"Costo estimado Nova por hora (USD)","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":3600,"stat":"Sum","metrics":[[{"expression":"(SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionInputTokens\"','Sum',3600))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionInputTokens\"','Sum',3600)))*${PrecioEntrada}/1000000+(SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionOutputTokens\"','Sum',3600))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionOutputTokens\"','Sum',3600)))*${PrecioSalida}/1000000","id":"c1","label":"USD por hora"}]]}},{"type":"metric","x":0,"y":25,"width":8,"height":6,"properties":{"title":"Errores y anomalías de la aplicación","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":60,"stat":"Sum","metrics":[[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"Errores\"','Sum',60))","id":"e0","label":"Errores"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"DuplicadosProcesador\"','Sum',60))","id":"e1","label":"DuplicadosProcesador"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ImagenNoValida\"','Sum',60))","id":"e2","label":"ImagenNoValida"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"EntradaLarga\"','Sum',60))","id":"e3","label":"EntradaLarga"}]]}},{"type":"metric","x":8,"y":25,"width":8,"height":6,"properties":{"title":"Lambda · errores y throttling","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":300,"stat":"Sum","metrics":[["AWS/Lambda","Errors","FunctionName","${Procesador}",{"stat":"Sum","label":"${Procesador} Errors"}],["AWS/Lambda","Throttles","FunctionName","${Procesador}",{"stat":"Sum","label":"${Procesador} Throttles"}],["AWS/Lambda","Errors","FunctionName","${Receptor}",{"stat":"Sum","label":"${Receptor} Errors"}],["AWS/Lambda","Throttles","FunctionName","${Receptor}",{"stat":"Sum","label":"${Receptor} Throttles"}]]}},{"type":"metric","x":16,"y":25,"width":8,"height":6,"properties":{"title":"Lambda procesador · duración (ms, límite 120000)","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":300,"stat":"Average","metrics":[["AWS/Lambda","Duration","FunctionName","${Procesador}",{"stat":"Average","label":"promedio"}],["AWS/Lambda","Duration","FunctionName","${Procesador}",{"stat":"p95","label":"p95"}],["AWS/Lambda","Duration","FunctionName","${Procesador}",{"stat":"Maximum","label":"máximo"}]],"annotations":{"horizontal":[{"label":"timeout","value":120000}]}}},{"type":"metric","x":0,"y":31,"width":12,"height":6,"properties":{"title":"API Gateway (HTTP) · solicitudes y errores","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":300,"stat":"Sum","metrics":[["AWS/ApiGateway","Count","ApiId","${Api}",{"stat":"Sum","label":"solicitudes"}],["AWS/ApiGateway","4xx","ApiId","${Api}",{"stat":"Sum","label":"4xx"}],["AWS/ApiGateway","5xx","ApiId","${Api}",{"stat":"Sum","label":"5xx"}]]}},{"type":"metric","x":12,"y":31,"width":12,"height":6,"properties":{"title":"API Gateway · latencia (ms)","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":300,"stat":"Average","metrics":[["AWS/ApiGateway","Latency","ApiId","${Api}",{"stat":"Average","label":"promedio"}],["AWS/ApiGateway","Latency","ApiId","${Api}",{"stat":"p95","label":"p95"}]]}},{"type":"log","x":0,"y":37,"width":24,"height":7,"properties":{"title":"Últimos errores del procesador","region":"${AWS::Region}","view":"table","query":"SOURCE '/aws/lambda/${Procesador}' | fields @timestamp, @message | filter @message like /ERROR|Traceback|Task timed out/ | sort @timestamp desc | limit 20"}},{"type":"metric","x":0,"y":44,"width":12,"height":6,"properties":{"title":"Receptor: recibidos, descartados, secreto inválido y límites por persona","region":"${AWS::Region}","view":"timeSeries","stacked":false,"period":60,"stat":"Sum","metrics":[[{"expression":"SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"UpdatesRecibidos\"','Sum',60))","id":"r0","label":"UpdatesRecibidos"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"DuplicadosDescartados\"','Sum',60))","id":"r1","label":"DuplicadosDescartados"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"SecretoInvalido\"','Sum',60))","id":"r2","label":"SecretoInvalido"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"LimiteMinutoExcedido\"','Sum',60))","id":"r3","label":"LimiteMinutoExcedido"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"LimiteDiaExcedido\"','Sum',60))","id":"r4","label":"LimiteDiaExcedido"}],[{"expression":"SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"LimiteError\"','Sum',60))","id":"r5","label":"LimiteError"}]]}}]}
+
+Outputs:
+  ApiUrl:
+    Description: Valor de URL_API para scripts/set_webhook.sh (sin /telegram)
+    Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.amazonaws.com'
+  SecretoArn:
+    Value: !Ref Secreto
+  AliasProcesador:
+    Description: Alias que invoca el receptor; apuntarlo a otra version es el rollback
+    Value: !Ref ProcesadorAliaslive
+  Dashboard:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Prefijo}-copiloto'
+  BucketDocs:
+    Value: !Ref BucketDocs
+  BucketMedia:
+    Value: !Ref BucketMedia
+  TablaMemoria:
+    Value: !Ref TablaMemoria
+  TablaUpdates:
+    Value: !Ref TablaUpdates
+  TablaLimites:
+    Value: !Ref TablaLimites
+  FuncionVigilante:
+    Description: Para una prueba manual - aws lambda invoke --function-name <este valor> --payload '{"solo":"PRO-CIB","avisar":true}' --cli-binary-format raw-in-base64-out salida.json
+    Value: !Ref Vigilante
+  BucketVigilado:
+    Value: !If [BucketExterno, !Ref BucketDocumentos, !Ref BucketDocs]

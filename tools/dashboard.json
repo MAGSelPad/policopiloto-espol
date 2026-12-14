@@ -1,0 +1,682 @@
+{
+  "widgets": [
+    {
+      "type": "text",
+      "x": 0,
+      "y": 0,
+      "width": 24,
+      "height": 3,
+      "properties": {
+        "markdown": "# PoliCopiloto ESPOL · Panel operativo\nMétricas EMF del namespace `CopilotoG9` (dimensión `Canal`: texto, voz, imagen) y métricas de Lambda y API Gateway. **Contrato de métricas:** se pueden agregar métricas nuevas, no renombrar las existentes. El costo es una **estimación** de las llamadas a Nova (RAG) con los precios de los parámetros de la pila; no incluye transcripción ni visión."
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 3,
+      "width": 6,
+      "height": 3,
+      "properties": {
+        "title": "Mensajes procesados (rango)",
+        "region": "${AWS::Region}",
+        "view": "singleValue",
+        "stat": "Sum",
+        "setPeriodToTimeRange": true,
+        "metrics": [
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"MensajesProcesados\"','Sum'))",
+              "id": "k0",
+              "label": "Mensajes procesados (rango)"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 6,
+      "y": 3,
+      "width": 6,
+      "height": 3,
+      "properties": {
+        "title": "Errores (rango)",
+        "region": "${AWS::Region}",
+        "view": "singleValue",
+        "stat": "Sum",
+        "setPeriodToTimeRange": true,
+        "metrics": [
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"Errores\"','Sum'))",
+              "id": "k6",
+              "label": "Errores (rango)"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 3,
+      "width": 6,
+      "height": 3,
+      "properties": {
+        "title": "Costo estimado Nova (rango, USD)",
+        "region": "${AWS::Region}",
+        "view": "singleValue",
+        "stat": "Sum",
+        "setPeriodToTimeRange": true,
+        "metrics": [
+          [
+            {
+              "expression": "(SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionInputTokens\"','Sum'))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionInputTokens\"','Sum')))*${PrecioEntrada}/1000000+(SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionOutputTokens\"','Sum'))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionOutputTokens\"','Sum')))*${PrecioSalida}/1000000",
+              "id": "k12",
+              "label": "Costo estimado Nova (rango, USD)"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 18,
+      "y": 3,
+      "width": 6,
+      "height": 3,
+      "properties": {
+        "title": "Costo estimado por 1000 mensajes (USD)",
+        "region": "${AWS::Region}",
+        "view": "singleValue",
+        "stat": "Sum",
+        "setPeriodToTimeRange": true,
+        "metrics": [
+          [
+            {
+              "expression": "(((SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionInputTokens\"','Sum'))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionInputTokens\"','Sum')))*${PrecioEntrada}/1000000)+((SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionOutputTokens\"','Sum'))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionOutputTokens\"','Sum')))*${PrecioSalida}/1000000))/SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"MensajesProcesados\"','Sum'))*1000",
+              "id": "k18",
+              "label": "Costo estimado por 1000 mensajes (USD)"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 6,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Mensajes por canal",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 60,
+        "stat": "Sum",
+        "metrics": [
+          [
+            {
+              "expression": "SEARCH('{CopilotoG9,Canal} MetricName=\"MensajesProcesados\"','Sum',60)",
+              "id": "m1",
+              "label": "Mensajes"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 6,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Latencia total por canal (promedio y p95, ms)",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 60,
+        "stat": "Average",
+        "metrics": [
+          [
+            {
+              "expression": "SEARCH('{CopilotoG9,Canal} MetricName=\"LatenciaMs\"','Average',60)",
+              "id": "l1",
+              "label": "promedio"
+            }
+          ],
+          [
+            {
+              "expression": "SEARCH('{CopilotoG9,Canal} MetricName=\"LatenciaMs\"','p95',60)",
+              "id": "l2",
+              "label": "p95"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 12,
+      "width": 12,
+      "height": 7,
+      "properties": {
+        "title": "Comportamiento del RAG (conteos)",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 300,
+        "stat": "Sum",
+        "metrics": [
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"Rechazos\"','Sum',300))",
+              "id": "q0",
+              "label": "Rechazos"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"SinResultados\"','Sum',300))",
+              "id": "q1",
+              "label": "SinResultados"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"Aclaraciones\"','Sum',300))",
+              "id": "q2",
+              "label": "Aclaraciones"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"FallosValidacion\"','Sum',300))",
+              "id": "q3",
+              "label": "FallosValidacion"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"RespuestaParcialValidada\"','Sum',300))",
+              "id": "q4",
+              "label": "RespuestaParcialValidada"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ReparacionesExitosas\"','Sum',300))",
+              "id": "q5",
+              "label": "ReparacionesExitosas"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ConsultaPersonal\"','Sum',300))",
+              "id": "q6",
+              "label": "ConsultaPersonal"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"RechazoRevertido\"','Sum',300))",
+              "id": "q7",
+              "label": "RechazoRevertido"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"RespuestasRapidas\"','Sum',300))",
+              "id": "q8",
+              "label": "RespuestasRapidas"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 12,
+      "width": 12,
+      "height": 7,
+      "properties": {
+        "title": "Latencia por etapa (promedio, ms)",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 300,
+        "stat": "Average",
+        "metrics": [
+          [
+            {
+              "expression": "AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionMs\"','Average',300))",
+              "id": "s0",
+              "label": "ClasificacionMs"
+            }
+          ],
+          [
+            {
+              "expression": "AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"RecuperacionMs\"','Average',300))",
+              "id": "s1",
+              "label": "RecuperacionMs"
+            }
+          ],
+          [
+            {
+              "expression": "AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionMs\"','Average',300))",
+              "id": "s2",
+              "label": "GeneracionMs"
+            }
+          ],
+          [
+            {
+              "expression": "AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"TranscripcionMs\"','Average',300))",
+              "id": "s3",
+              "label": "TranscripcionMs"
+            }
+          ],
+          [
+            {
+              "expression": "AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"InferenciaVisionMs\"','Average',300))",
+              "id": "s4",
+              "label": "InferenciaVisionMs"
+            }
+          ],
+          [
+            {
+              "expression": "AVG(SEARCH('{CopilotoG9,Canal} MetricName=\"DescargaImagenMs\"','Average',300))",
+              "id": "s5",
+              "label": "DescargaImagenMs"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 19,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Tokens de Nova por etapa",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 300,
+        "stat": "Sum",
+        "metrics": [
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionInputTokens\"','Sum',300))",
+              "id": "t0",
+              "label": "ClasificacionInputTokens"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionOutputTokens\"','Sum',300))",
+              "id": "t1",
+              "label": "ClasificacionOutputTokens"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionInputTokens\"','Sum',300))",
+              "id": "t2",
+              "label": "GeneracionInputTokens"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionOutputTokens\"','Sum',300))",
+              "id": "t3",
+              "label": "GeneracionOutputTokens"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 19,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Costo estimado Nova por hora (USD)",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 3600,
+        "stat": "Sum",
+        "metrics": [
+          [
+            {
+              "expression": "(SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionInputTokens\"','Sum',3600))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionInputTokens\"','Sum',3600)))*${PrecioEntrada}/1000000+(SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"GeneracionOutputTokens\"','Sum',3600))+SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ClasificacionOutputTokens\"','Sum',3600)))*${PrecioSalida}/1000000",
+              "id": "c1",
+              "label": "USD por hora"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 25,
+      "width": 8,
+      "height": 6,
+      "properties": {
+        "title": "Errores y anomalías de la aplicación",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 60,
+        "stat": "Sum",
+        "metrics": [
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"Errores\"','Sum',60))",
+              "id": "e0",
+              "label": "Errores"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"DuplicadosProcesador\"','Sum',60))",
+              "id": "e1",
+              "label": "DuplicadosProcesador"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"ImagenNoValida\"','Sum',60))",
+              "id": "e2",
+              "label": "ImagenNoValida"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Canal} MetricName=\"EntradaLarga\"','Sum',60))",
+              "id": "e3",
+              "label": "EntradaLarga"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 8,
+      "y": 25,
+      "width": 8,
+      "height": 6,
+      "properties": {
+        "title": "Lambda · errores y throttling",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 300,
+        "stat": "Sum",
+        "metrics": [
+          [
+            "AWS/Lambda",
+            "Errors",
+            "FunctionName",
+            "${Procesador}",
+            {
+              "stat": "Sum",
+              "label": "${Procesador} Errors"
+            }
+          ],
+          [
+            "AWS/Lambda",
+            "Throttles",
+            "FunctionName",
+            "${Procesador}",
+            {
+              "stat": "Sum",
+              "label": "${Procesador} Throttles"
+            }
+          ],
+          [
+            "AWS/Lambda",
+            "Errors",
+            "FunctionName",
+            "${Receptor}",
+            {
+              "stat": "Sum",
+              "label": "${Receptor} Errors"
+            }
+          ],
+          [
+            "AWS/Lambda",
+            "Throttles",
+            "FunctionName",
+            "${Receptor}",
+            {
+              "stat": "Sum",
+              "label": "${Receptor} Throttles"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 16,
+      "y": 25,
+      "width": 8,
+      "height": 6,
+      "properties": {
+        "title": "Lambda procesador · duración (ms, límite 120000)",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 300,
+        "stat": "Average",
+        "metrics": [
+          [
+            "AWS/Lambda",
+            "Duration",
+            "FunctionName",
+            "${Procesador}",
+            {
+              "stat": "Average",
+              "label": "promedio"
+            }
+          ],
+          [
+            "AWS/Lambda",
+            "Duration",
+            "FunctionName",
+            "${Procesador}",
+            {
+              "stat": "p95",
+              "label": "p95"
+            }
+          ],
+          [
+            "AWS/Lambda",
+            "Duration",
+            "FunctionName",
+            "${Procesador}",
+            {
+              "stat": "Maximum",
+              "label": "máximo"
+            }
+          ]
+        ],
+        "annotations": {
+          "horizontal": [
+            {
+              "label": "timeout",
+              "value": 120000
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 31,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "API Gateway (HTTP) · solicitudes y errores",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 300,
+        "stat": "Sum",
+        "metrics": [
+          [
+            "AWS/ApiGateway",
+            "Count",
+            "ApiId",
+            "${Api}",
+            {
+              "stat": "Sum",
+              "label": "solicitudes"
+            }
+          ],
+          [
+            "AWS/ApiGateway",
+            "4xx",
+            "ApiId",
+            "${Api}",
+            {
+              "stat": "Sum",
+              "label": "4xx"
+            }
+          ],
+          [
+            "AWS/ApiGateway",
+            "5xx",
+            "ApiId",
+            "${Api}",
+            {
+              "stat": "Sum",
+              "label": "5xx"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 31,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "API Gateway · latencia (ms)",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 300,
+        "stat": "Average",
+        "metrics": [
+          [
+            "AWS/ApiGateway",
+            "Latency",
+            "ApiId",
+            "${Api}",
+            {
+              "stat": "Average",
+              "label": "promedio"
+            }
+          ],
+          [
+            "AWS/ApiGateway",
+            "Latency",
+            "ApiId",
+            "${Api}",
+            {
+              "stat": "p95",
+              "label": "p95"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "log",
+      "x": 0,
+      "y": 37,
+      "width": 24,
+      "height": 7,
+      "properties": {
+        "title": "Últimos errores del procesador",
+        "region": "${AWS::Region}",
+        "view": "table",
+        "query": "SOURCE '/aws/lambda/${Procesador}' | fields @timestamp, @message | filter @message like /ERROR|Traceback|Task timed out/ | sort @timestamp desc | limit 20"
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 44,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Receptor: recibidos, descartados, secreto inválido y límites por persona",
+        "region": "${AWS::Region}",
+        "view": "timeSeries",
+        "stacked": false,
+        "period": 60,
+        "stat": "Sum",
+        "metrics": [
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"UpdatesRecibidos\"','Sum',60))",
+              "id": "r0",
+              "label": "UpdatesRecibidos"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"DuplicadosDescartados\"','Sum',60))",
+              "id": "r1",
+              "label": "DuplicadosDescartados"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"SecretoInvalido\"','Sum',60))",
+              "id": "r2",
+              "label": "SecretoInvalido"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"LimiteMinutoExcedido\"','Sum',60))",
+              "id": "r3",
+              "label": "LimiteMinutoExcedido"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"LimiteDiaExcedido\"','Sum',60))",
+              "id": "r4",
+              "label": "LimiteDiaExcedido"
+            }
+          ],
+          [
+            {
+              "expression": "SUM(SEARCH('{CopilotoG9,Servicio} MetricName=\"LimiteError\"','Sum',60))",
+              "id": "r5",
+              "label": "LimiteError"
+            }
+          ]
+        ]
+      }
+    }
+  ]
+}
